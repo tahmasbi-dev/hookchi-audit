@@ -10,9 +10,9 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/stretchr/testify/require"
-	auditv1 "github.com/tahmasbi-dev/hookchi-audit/api/v1"
 	"github.com/tahmasbi-dev/hookchi-audit/outbox"
 	"github.com/tahmasbi-dev/hookchi-audit/outbox/grpcsink"
+	auditv1 "github.com/tahmasbi-dev/hookchi-contracts/gen/go/audit/v1"
 	"go.uber.org/goleak"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"

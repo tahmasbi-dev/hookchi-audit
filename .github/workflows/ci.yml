@@ -59,19 +59,3 @@ jobs:
       - name: Lint
         run: make lint
 
-  proto:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
-        with:
-          go-version: "1.26.x"
-      - uses: bufbuild/buf-setup-action@v1
-        with:
-          version: "1.75.0"
-      - name: Install protoc plugins
-        run: |
-          make proto-tools
-          echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
-      - name: Check generated code
-        run: make proto-check

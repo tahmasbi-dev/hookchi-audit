@@ -14,8 +14,8 @@ import (
 	"time"
 
 	"github.com/google/uuid"
-	"github.com/tahmasbi-dev/hookchi-audit/api/v1"
 	"github.com/tahmasbi-dev/hookchi-audit/outbox"
+	auditv1 "github.com/tahmasbi-dev/hookchi-contracts/gen/go/audit/v1"
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
 

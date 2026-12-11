@@ -29,7 +29,3 @@ linters-settings:
       - .Scan(
       - .Exec(
       - .QueryRow(
-
-issues:
-  exclude-dirs:
-    - api/v1
