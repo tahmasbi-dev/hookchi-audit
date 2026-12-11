@@ -107,6 +107,8 @@ func TestPublisherPublishesAndShutsDownCleanly(t *testing.T) {
 	require.NotNil(t, row.PublishedAt)
 	require.Zero(t, row.PublishAttempts)
 	require.Nil(t, row.LastError)
+	require.Nil(t, row.ClaimedBy, "the lease must be cleared after success")
+	require.Nil(t, row.ClaimedUntil)
 
 	got := eventsByID(sink.Batches())[id]
 	require.Len(t, got, 1, "event must be sent exactly once")
@@ -148,6 +150,8 @@ func TestPublisherBacksOffOnTransportError(t *testing.T) {
 	require.Nil(t, row.PublishedAt)
 	require.Equal(t, 1, row.PublishAttempts)
 	require.Contains(t, *row.LastError, "audit service down")
+	require.Nil(t, row.ClaimedBy, "a failed batch must release its lease")
+	require.Nil(t, row.ClaimedUntil)
 
 	// The minimum jittered delay is 0.8 * 300ms = 240ms.
 	calls := sink.Calls()
@@ -185,6 +189,8 @@ func TestPublisherDeadLettersRejectedEvents(t *testing.T) {
 	require.Nil(t, row.PublishedAt)
 	require.GreaterOrEqual(t, row.PublishAttempts, 2)
 	require.Equal(t, "invalid json", *row.LastError)
+	require.Nil(t, row.ClaimedBy, "a dead-lettered row must release its lease")
+	require.Nil(t, row.ClaimedUntil)
 
 	calls := sink.Calls()
 	time.Sleep(150 * time.Millisecond)
@@ -225,6 +231,7 @@ func TestPublisherHandlesPartialResult(t *testing.T) {
 	rejected := getOutboxRow(t, db, rejectedID)
 	require.Nil(t, rejected.PublishedAt)
 	require.Nil(t, rejected.DeadLetteredAt)
+	require.Nil(t, rejected.ClaimedBy, "a rejection must release its lease")
 	require.Equal(t, 1, rejected.PublishAttempts)
 	require.Equal(t, "unknown tenant", *rejected.LastError)
 }
@@ -422,6 +429,183 @@ func TestPublisherFinishesInFlightBatchOnShutdown(t *testing.T) {
 	require.NotNil(t, row.PublishedAt, "the in-flight batch must be committed during shutdown")
 }
 
+// Criterion: a claimed row carries a lease while the RPC runs, and the lease
+// is cleared when the row is published.
+func TestPublisherLeasesRowsWhilePublishing(t *testing.T) {
+	db := newMigratedTestDB(t)
+	sink := newFakeSink()
+
+	started := make(chan struct{})
+	release := make(chan struct{})
+	var once sync.Once
+	sink.SetHandler(func(ctx context.Context, events []outbox.Event) (outbox.BatchResult, error) {
+		once.Do(func() { close(started) })
+		select {
+		case <-release:
+			return outbox.BatchResult{Accepted: eventIDs(events)}, nil
+		case <-ctx.Done():
+			return outbox.BatchResult{}, ctx.Err()
+		}
+	})
+
+	cfg := fastConfig()
+	cfg.SweepInterval = time.Hour
+
+	id := insertEvent(t, db, sampleEvent())
+	p := newTestPublisher(t, db, sink, cfg)
+	runPublisher(t, p)
+
+	select {
+	case <-started:
+	case <-time.After(10 * time.Second):
+		t.Fatal("publisher did not start publishing")
+	}
+
+	claim := getOutboxRow(t, db, id)
+	require.NotNil(t, claim.ClaimedBy, "the row must be leased during the RPC")
+	require.NotNil(t, claim.ClaimedUntil)
+	require.True(t, claim.ClaimedUntil.After(time.Now()), "the lease must end in the future")
+	require.Nil(t, claim.PublishedAt)
+
+	close(release)
+	waitFor(t, 10*time.Second, 20*time.Millisecond, "row published", func() bool {
+		return getOutboxRow(t, db, id).PublishedAt != nil
+	})
+
+	done := getOutboxRow(t, db, id)
+	require.Nil(t, done.ClaimedBy)
+	require.Nil(t, done.ClaimedUntil)
+}
+
+// Criterion: a row with a live lease is skipped by another publisher, and no
+// row is sent twice.
+func TestPublisherSkipsLiveLease(t *testing.T) {
+	db := newMigratedTestDB(t)
+
+	blocked := newFakeSink()
+	started := make(chan struct{})
+	release := make(chan struct{})
+	var once sync.Once
+	blocked.SetHandler(func(ctx context.Context, events []outbox.Event) (outbox.BatchResult, error) {
+		once.Do(func() { close(started) })
+		select {
+		case <-release:
+			return outbox.BatchResult{Accepted: eventIDs(events)}, nil
+		case <-ctx.Done():
+			return outbox.BatchResult{}, ctx.Err()
+		}
+	})
+	other := newFakeSink()
+
+	// Force a total order: the first row is older.
+	firstID := insertEvent(t, db, sampleEvent())
+	mustExec(t, db.pool, `UPDATE outbox_events SET created_at = now() - interval '2 minutes' WHERE id = $1`, firstID)
+	secondID := insertEvent(t, db, sampleEvent())
+	mustExec(t, db.pool, `UPDATE outbox_events SET created_at = now() - interval '1 minute' WHERE id = $1`, secondID)
+
+	cfg1 := fastConfig()
+	cfg1.BatchSize = 1
+	cfg1.SweepInterval = time.Hour
+	runPublisher(t, newTestPublisher(t, db, blocked, cfg1))
+
+	select {
+	case <-started:
+	case <-time.After(10 * time.Second):
+		t.Fatal("first publisher did not start publishing")
+	}
+	require.NotNil(t, getOutboxRow(t, db, firstID).ClaimedBy, "the first row must be leased")
+
+	cfg2 := fastConfig()
+	cfg2.SweepInterval = time.Hour
+	runPublisher(t, newTestPublisher(t, db, other, cfg2))
+
+	waitFor(t, 10*time.Second, 20*time.Millisecond, "second row published", func() bool {
+		return getOutboxRow(t, db, secondID).PublishedAt != nil
+	})
+
+	_, sentLeasedRow := eventsByID(other.Batches())[firstID]
+	require.False(t, sentLeasedRow, "a live lease must be skipped")
+	require.Nil(t, getOutboxRow(t, db, firstID).PublishedAt)
+
+	close(release)
+	waitFor(t, 10*time.Second, 20*time.Millisecond, "leased row published by its owner", func() bool {
+		return getOutboxRow(t, db, firstID).PublishedAt != nil
+	})
+	require.Len(t, eventsByID(blocked.Batches())[firstID], 1)
+	require.Len(t, eventsByID(other.Batches())[secondID], 1)
+}
+
+// Criterion: an orphan lease, left by a dead publisher, is reclaimed after it
+// expires.
+func TestPublisherReclaimsExpiredLease(t *testing.T) {
+	db := newMigratedTestDB(t)
+	sink := newFakeSink()
+
+	id := insertEvent(t, db, sampleEvent())
+	mustExec(t, db.pool,
+		`UPDATE outbox_events SET claimed_by = 'dead-instance', claimed_until = now() - interval '1 minute' WHERE id = $1`, id)
+
+	cfg := fastConfig()
+	cfg.SweepInterval = time.Hour
+	runPublisher(t, newTestPublisher(t, db, sink, cfg))
+
+	waitFor(t, 10*time.Second, 20*time.Millisecond, "expired lease reclaimed", func() bool {
+		return getOutboxRow(t, db, id).PublishedAt != nil
+	})
+
+	row := getOutboxRow(t, db, id)
+	require.Nil(t, row.ClaimedBy)
+	require.Nil(t, row.ClaimedUntil)
+}
+
+// Criterion: a publisher that lost its lease cannot write the row status. A
+// resumed process must not overwrite the new owner.
+func TestPublisherStaleOwnerDoesNotOverwrite(t *testing.T) {
+	db := newMigratedTestDB(t)
+	sink := newFakeSink()
+
+	started := make(chan struct{})
+	release := make(chan struct{})
+	var once sync.Once
+	sink.SetHandler(func(ctx context.Context, events []outbox.Event) (outbox.BatchResult, error) {
+		once.Do(func() { close(started) })
+		select {
+		case <-release:
+			return outbox.BatchResult{Accepted: eventIDs(events)}, nil
+		case <-ctx.Done():
+			return outbox.BatchResult{}, ctx.Err()
+		}
+	})
+
+	cfg := fastConfig()
+	cfg.SweepInterval = time.Hour
+
+	id := insertEvent(t, db, sampleEvent())
+	runPublisher(t, newTestPublisher(t, db, sink, cfg))
+
+	select {
+	case <-started:
+	case <-time.After(10 * time.Second):
+		t.Fatal("publisher did not start publishing")
+	}
+
+	// Another instance takes the row after the lease expired.
+	mustExec(t, db.pool,
+		`UPDATE outbox_events SET claimed_by = 'thief', claimed_until = now() + interval '10 minutes' WHERE id = $1`, id)
+
+	close(release)
+	waitFor(t, 10*time.Second, 20*time.Millisecond, "first sink call", func() bool {
+		return sink.Calls() >= 1
+	})
+	time.Sleep(300 * time.Millisecond) // let the guarded status write run
+
+	row := getOutboxRow(t, db, id)
+	require.Nil(t, row.PublishedAt, "a stale owner must not mark the row published")
+	require.Nil(t, row.LastError)
+	require.NotNil(t, row.ClaimedBy)
+	require.Equal(t, "thief", *row.ClaimedBy)
+}
+
 // Criterion: published rows are pruned; unpublished and dead-lettered rows stay.
 func TestPublisherPrunesOnlyPublishedRows(t *testing.T) {
 	db := newMigratedTestDB(t)
@@ -496,6 +680,8 @@ func TestPublisherMetrics(t *testing.T) {
 	p.Wake()
 
 	for _, name := range []string{
+		"outbox_unpublished_events",
+		"outbox_claimed_events",
 		"outbox_publish_batch_size",
 		"outbox_publish_duration_seconds",
 		"outbox_dead_lettered_total",

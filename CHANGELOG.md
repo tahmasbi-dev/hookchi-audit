@@ -6,6 +6,8 @@ and the project uses [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-11
+
 ### Changed
 
 - The audit contract moved to the shared contracts module
@@ -13,6 +15,18 @@ and the project uses [Semantic Versioning](https://semver.org/).
   `auditv1`). The library no longer ships `api/v1`; import the gRPC client
   from the contracts module, pinned at `v0.2.0`. Updates to the proto now
   happen in one place for every service.
+- Claiming no longer holds a transaction or row locks during the gRPC call.
+  A short transaction selects rows with `FOR UPDATE SKIP LOCKED` and marks
+  them with a lease. The status write happens after the RPC, in another short
+  transaction, and is guarded by the claim owner.
+
+### Added
+
+- `Config.ClaimLease` (default 1m, must be at least `RPCTimeout`).
+- Migration `000002_add_claim_lease` with `claimed_by` and `claimed_until`.
+- `outbox_claimed_events` gauge for rows with a live lease.
+- Orphan recovery: an expired lease can be claimed by any publisher, so a
+  crashed instance never blocks a row forever.
 
 ## [0.1.0] - 2026-12-11
 
@@ -42,5 +56,6 @@ and the project uses [Semantic Versioning](https://semver.org/).
   did not have. The Audit Service needs `event.id` as the idempotency key.
   Writers leave it zero; the publisher fills it from the outbox row.
 
-[Unreleased]: https://github.com/tahmasbi-dev/hookchi-audit/compare/v0.1.0...HEAD
+[Unreleased]: https://github.com/tahmasbi-dev/hookchi-audit/compare/v0.2.0...HEAD
+[0.2.0]: https://github.com/tahmasbi-dev/hookchi-audit/releases/tag/v0.2.0
 [0.1.0]: https://github.com/tahmasbi-dev/hookchi-audit/releases/tag/v0.1.0

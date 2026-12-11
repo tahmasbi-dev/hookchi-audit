@@ -24,7 +24,7 @@ var requiredColumns = []string{
 	"id", "tenant_id", "actor_id", "actor_type", "action", "resource_type",
 	"resource_id", "before", "after", "ip", "user_agent", "occurred_at",
 	"created_at", "published_at", "publish_attempts", "last_error",
-	"dead_lettered_at",
+	"claimed_by", "claimed_until", "dead_lettered_at",
 }
 
 // Publisher claims unpublished rows from outbox_events and pushes them to the
@@ -159,22 +159,18 @@ func (p *Publisher) drainOnce(ctx context.Context) {
 		p.logger.Error().Err(err).Msg("outbox: drain failed")
 		return
 	}
-	p.refreshUnpublished(ctx)
+	p.refreshGauges(ctx)
 }
 
-// drain claims one batch inside one transaction and publishes it.
+// drain claims one batch with a short lease and publishes it. No transaction
+// or row lock stays open during the RPC.
 func (p *Publisher) drain(ctx context.Context) error {
-	tx, err := p.pool.Begin(ctx)
-	if err != nil {
-		return fmt.Errorf("outbox: begin: %w", err)
-	}
-	defer func() {
-		rbCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-		_ = tx.Rollback(rbCtx) // a no-op after Commit
-	}()
+	owner := uuid.NewString()
 
-	rows, err := claim(ctx, tx, p.cfg.BatchSize)
+	claimCtx, claimCancel := context.WithTimeout(context.WithoutCancel(ctx), p.cfg.ShutdownDrainTimeout)
+	defer claimCancel()
+
+	rows, err := p.claimBatch(claimCtx, owner)
 	if err != nil {
 		return err
 	}
@@ -182,7 +178,6 @@ func (p *Publisher) drain(ctx context.Context) error {
 		return nil
 	}
 
-	rows = limitBatch(rows, p.cfg.BatchBytes)
 	events := make([]Event, len(rows))
 	for i, r := range rows {
 		events[i] = toEvent(r)
@@ -201,11 +196,8 @@ func (p *Publisher) drain(ctx context.Context) error {
 	defer dbCancel()
 
 	if publishErr != nil {
-		if err := recordPublishFailure(dbCtx, tx, rows, publishErr); err != nil {
+		if err := p.recordFailure(dbCtx, rows, owner, publishErr); err != nil {
 			return err
-		}
-		if err := tx.Commit(dbCtx); err != nil {
-			return fmt.Errorf("outbox: commit publish failure: %w", err)
 		}
 		next := p.setBackoff(maxAttempts(rows) + 1)
 		reason := errorReason(publishErr)
@@ -220,16 +212,8 @@ func (p *Publisher) drain(ctx context.Context) error {
 	}
 
 	accepted, rejected := reconcile(rows, res)
-	if err := markPublished(dbCtx, tx, accepted); err != nil {
+	if err := p.recordSuccess(dbCtx, accepted, rejected, owner); err != nil {
 		return err
-	}
-	for _, rej := range rejected {
-		if err := p.recordRejection(dbCtx, tx, rej); err != nil {
-			return err
-		}
-	}
-	if err := tx.Commit(dbCtx); err != nil {
-		return fmt.Errorf("outbox: commit published batch: %w", err)
 	}
 	p.clearBackoff()
 
@@ -242,43 +226,117 @@ func (p *Publisher) drain(ctx context.Context) error {
 	return nil
 }
 
-func recordPublishFailure(ctx context.Context, tx pgx.Tx, rows []claimRow, publishErr error) error {
+// claimBatch selects rows, trims the batch, marks the kept rows with this
+// owner and a lease, then commits. The select locks rows only for these few
+// statements; after the commit the lease keeps other publishers away.
+func (p *Publisher) claimBatch(ctx context.Context, owner string) ([]claimRow, error) {
+	tx, err := p.pool.Begin(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("outbox: begin claim: %w", err)
+	}
+	defer rollback(tx)
+
+	rows, err := claim(ctx, tx, p.cfg.BatchSize)
+	if err != nil {
+		return nil, err
+	}
+	if len(rows) == 0 {
+		return nil, nil
+	}
+
+	rows = limitBatch(rows, p.cfg.BatchBytes)
+	if err := markClaimed(ctx, tx, rows, owner, p.cfg.ClaimLease); err != nil {
+		return nil, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return nil, fmt.Errorf("outbox: commit claim: %w", err)
+	}
+	return rows, nil
+}
+
+// recordFailure stores a transport error and releases the lease, but only for
+// rows this owner still holds.
+func (p *Publisher) recordFailure(ctx context.Context, rows []claimRow, owner string, publishErr error) error {
 	ids := make([]uuid.UUID, len(rows))
 	for i, r := range rows {
 		ids[i] = r.ID
 	}
+
+	tx, err := p.pool.Begin(ctx)
+	if err != nil {
+		return fmt.Errorf("outbox: begin failure update: %w", err)
+	}
+	defer rollback(tx)
+
 	if _, err := tx.Exec(ctx,
-		`UPDATE outbox_events SET publish_attempts = publish_attempts + 1, last_error = $1 WHERE id = ANY($2)`,
-		publishErr.Error(), ids); err != nil {
+		`UPDATE outbox_events
+		 SET publish_attempts = publish_attempts + 1,
+		     last_error = $1,
+		     claimed_by = NULL,
+		     claimed_until = NULL
+		 WHERE id = ANY($2) AND claimed_by = $3`,
+		publishErr.Error(), ids, owner); err != nil {
 		return fmt.Errorf("outbox: record publish failure: %w", err)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return fmt.Errorf("outbox: commit publish failure: %w", err)
 	}
 	return nil
 }
 
-func markPublished(ctx context.Context, tx pgx.Tx, ids []uuid.UUID) error {
-	if len(ids) == 0 {
-		return nil
+// recordSuccess stores the per-event result in one short transaction. Rows
+// that another publisher took over after lease expiry are left untouched.
+func (p *Publisher) recordSuccess(ctx context.Context, accepted []uuid.UUID, rejected []RejectedEvent, owner string) error {
+	tx, err := p.pool.Begin(ctx)
+	if err != nil {
+		return fmt.Errorf("outbox: begin result update: %w", err)
 	}
-	if _, err := tx.Exec(ctx,
-		`UPDATE outbox_events SET published_at = now(), last_error = NULL
-		 WHERE id = ANY($1) AND published_at IS NULL`, ids); err != nil {
-		return fmt.Errorf("outbox: mark published: %w", err)
+	defer rollback(tx)
+
+	if len(accepted) > 0 {
+		if _, err := tx.Exec(ctx,
+			`UPDATE outbox_events
+			 SET published_at = now(),
+			     last_error = NULL,
+			     claimed_by = NULL,
+			     claimed_until = NULL
+			 WHERE id = ANY($1) AND claimed_by = $2`, accepted, owner); err != nil {
+			return fmt.Errorf("outbox: mark published: %w", err)
+		}
+	}
+
+	for _, rej := range rejected {
+		if err := p.recordRejection(ctx, tx, rej, owner); err != nil {
+			return err
+		}
+	}
+
+	if err := tx.Commit(ctx); err != nil {
+		return fmt.Errorf("outbox: commit published batch: %w", err)
 	}
 	return nil
+}
+
+func rollback(tx pgx.Tx) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	_ = tx.Rollback(ctx) // a no-op after Commit
 }
 
 // recordRejection counts one semantic rejection and dead-letters the row when
-// it reaches MaxPublishAttempts.
-func (p *Publisher) recordRejection(ctx context.Context, tx pgx.Tx, rej RejectedEvent) error {
+// it reaches MaxPublishAttempts. It only touches rows this owner still holds.
+func (p *Publisher) recordRejection(ctx context.Context, tx pgx.Tx, rej RejectedEvent, owner string) error {
 	var deadLettered bool
 	err := tx.QueryRow(ctx,
 		`UPDATE outbox_events
 		 SET publish_attempts = publish_attempts + 1,
 		     last_error = $2,
-		     dead_lettered_at = CASE WHEN publish_attempts + 1 >= $3 THEN now() ELSE dead_lettered_at END
-		 WHERE id = $1 AND published_at IS NULL AND dead_lettered_at IS NULL
+		     dead_lettered_at = CASE WHEN publish_attempts + 1 >= $3 THEN now() ELSE dead_lettered_at END,
+		     claimed_by = NULL,
+		     claimed_until = NULL
+		 WHERE id = $1 AND claimed_by = $4
 		 RETURNING publish_attempts >= $3`,
-		rej.ID, rej.Reason, p.cfg.MaxPublishAttempts).Scan(&deadLettered)
+		rej.ID, rej.Reason, p.cfg.MaxPublishAttempts, owner).Scan(&deadLettered)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil
 	}
@@ -315,15 +373,20 @@ func (p *Publisher) prune(ctx context.Context) {
 	}
 }
 
-func (p *Publisher) refreshUnpublished(ctx context.Context) {
-	var n int64
-	err := p.pool.QueryRow(ctx,
-		`SELECT count(*) FROM outbox_events WHERE published_at IS NULL AND dead_lettered_at IS NULL`).Scan(&n)
+// refreshGauges updates the backlog size and the number of live leases.
+func (p *Publisher) refreshGauges(ctx context.Context) {
+	var unpublished, claimed int64
+	err := p.pool.QueryRow(ctx, `
+		SELECT count(*) FILTER (WHERE published_at IS NULL AND dead_lettered_at IS NULL),
+		       count(*) FILTER (WHERE published_at IS NULL AND dead_lettered_at IS NULL
+		                        AND claimed_until > now())
+		FROM outbox_events`).Scan(&unpublished, &claimed)
 	if err != nil {
-		p.logger.Debug().Err(err).Msg("outbox: count unpublished failed")
+		p.logger.Debug().Err(err).Msg("outbox: count rows failed")
 		return
 	}
-	p.m.unpublished.Set(float64(n))
+	p.m.unpublished.Set(float64(unpublished))
+	p.m.claimed.Set(float64(claimed))
 }
 
 // limitBatch drops trailing rows that would exceed maxBytes. The first row is

@@ -62,7 +62,9 @@ migrate -database "$DATABASE_URL" -path ./outbox/migrations up
 **Option 3: plain psql:**
 
 ```bash
-psql "$DATABASE_URL" -f outbox/migrations/000001_create_outbox.up.sql
+for f in outbox/migrations/*.up.sql; do
+  psql "$DATABASE_URL" -f "$f"
+done
 ```
 
 Use `.down.sql` to roll back. It drops the table, so do not run it while
@@ -147,7 +149,7 @@ All `Config` fields are optional. Zero means the default:
 
 | Field | Default | Meaning |
 | --- | --- | --- |
-| `BatchSize` | 100 | max rows claimed per transaction |
+| `BatchSize` | 100 | max rows claimed per batch |
 | `BatchBytes` | 1 MiB | max estimated payload per gRPC call |
 | `SweepInterval` | 5s | poll interval when no `Wake` arrives |
 | `PruneInterval` | 1h | how often published rows are deleted |
@@ -157,6 +159,7 @@ All `Config` fields are optional. Zero means the default:
 | `BackoffMax` | 60s | retry delay cap |
 | `ShutdownDrainTimeout` | 15s | bound for the final drain and DB work |
 | `RPCTimeout` | 10s | bound for one `PublishBatch` RPC |
+| `ClaimLease` | 1m | how long a claimed row stays reserved; must be >= `RPCTimeout` |
 
 ## 4. Audit Service contract
 
@@ -202,10 +205,21 @@ these fields only by rejecting the event, never by failing the batch.
 ## 5. Failure model
 
 - **At-least-once.** A row is marked published only after the service confirms
-  it. A crash between the RPC and the commit causes a resend. Deduplication on
-  `event.id` makes the resend harmless.
-- **Claiming.** Each batch is claimed with one transaction using
-  `FOR UPDATE SKIP LOCKED`. Several publisher instances can run safely.
+  it. A crash between the RPC and the status write causes a resend.
+  Deduplication on `event.id` makes the resend harmless.
+- **Claiming.** Each batch is claimed in one short transaction. The rows are
+  selected with `FOR UPDATE SKIP LOCKED` and marked with `claimed_by` and
+  `claimed_until = now() + ClaimLease`, then the transaction commits. Row
+  locks last milliseconds; the lease keeps other publishers away during the
+  RPC. No transaction or connection stays open across the network call.
+- **Leases and orphans.** A live lease is skipped by other publishers. If a
+  publisher dies, its lease expires and another instance takes the row. No
+  cleanup job runs and no row stays stuck. If that process resumes later, its
+  status write is guarded by `claimed_by` and changes nothing.
+- **Duplicates after lease expiry.** If an RPC runs longer than the lease
+  (only possible after a pause or a stall), another instance may send the same
+  row; the Audit Service dedupes on `event.id`. `ClaimLease` must be at least
+  `RPCTimeout`, and `NewPublisher` rejects a smaller value.
 - **Ordering.** Rows are claimed in `created_at, id` order. There is no global
   ordering guarantee across batches or publishers.
 - **Transport errors.** `publish_attempts` and `last_error` are recorded, the
@@ -230,10 +244,12 @@ these fields only by rejecting the event, never by failing the batch.
   final drain runs inside `ShutdownDrainTimeout`. Rows not drained stay in
   Postgres.
 - **Metrics** (registered on the default Prometheus registry):
-  `outbox_unpublished_events`, `outbox_publish_batch_size`,
-  `outbox_publish_duration_seconds`, `outbox_publish_errors_total{reason}`,
-  `outbox_dead_lettered_total`, `outbox_wakes_total{outcome}`,
-  `outbox_prune_deleted_total`.
+  `outbox_unpublished_events`, `outbox_claimed_events`,
+  `outbox_publish_batch_size`, `outbox_publish_duration_seconds`,
+  `outbox_publish_errors_total{reason}`, `outbox_dead_lettered_total`,
+  `outbox_wakes_total{outcome}`, `outbox_prune_deleted_total`.
+  A claimed count that stays above zero with no running publisher means
+  orphan leases; they clear themselves when the lease ends.
 - **Logs** use `zerolog` with the component field `outbox-publisher`.
 
 ## 6. gRPC client configuration
@@ -280,6 +296,16 @@ sink := grpcsink.New(auditv1.NewAuditServiceClient(client.Conn()))
 - No admin UI, CLI or replay tool.
 
 ## 8. Upgrade notes
+
+**v0.2.0.**
+
+- Migration `000002_add_claim_lease` adds `claimed_by` and `claimed_until`.
+  Apply it before you start the new binary. `NewPublisher` refuses to start
+  until both columns exist.
+- Claims are now short transactions with a lease, not a transaction that spans
+  the RPC. Set `Config.ClaimLease` if you need a different lease length. It
+  must be at least `RPCTimeout`.
+- The public API is unchanged.
 
 **v0.1.0 (initial release).**
 

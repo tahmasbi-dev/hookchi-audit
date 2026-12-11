@@ -10,6 +10,7 @@ import (
 // process so that several Publishers can live in one test binary.
 type metrics struct {
 	unpublished    prometheus.Gauge
+	claimed        prometheus.Gauge
 	publishBatch   prometheus.Histogram
 	publishLatency prometheus.Histogram
 	publishErrors  *prometheus.CounterVec
@@ -29,6 +30,10 @@ func registerMetrics() metrics {
 			unpublished: prometheus.NewGauge(prometheus.GaugeOpts{
 				Name: "outbox_unpublished_events",
 				Help: "Rows in outbox_events that are neither published nor dead-lettered.",
+			}),
+			claimed: prometheus.NewGauge(prometheus.GaugeOpts{
+				Name: "outbox_claimed_events",
+				Help: "Unpublished rows with a live publisher lease.",
 			}),
 			publishBatch: prometheus.NewHistogram(prometheus.HistogramOpts{
 				Name:    "outbox_publish_batch_size",
@@ -62,6 +67,7 @@ func registerMetrics() metrics {
 		// after the first registration keeps the first collectors.
 		prometheus.MustRegister(
 			shared.unpublished,
+			shared.claimed,
 			shared.publishBatch,
 			shared.publishLatency,
 			shared.publishErrors,

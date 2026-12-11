@@ -26,15 +26,17 @@ type claimRow struct {
 	PublishAttempts int
 }
 
-// claim selects up to limit unpublished rows and locks them for the duration
-// of tx. Rows locked by another publisher are skipped, so several instances
-// can run safely.
+// claim selects up to limit rows that are unpublished, not dead-lettered and
+// not under a live lease, and locks them for the duration of tx. Rows locked
+// by another publisher are skipped, so several instances can run safely.
 func claim(ctx context.Context, tx pgx.Tx, limit int) ([]claimRow, error) {
 	const q = `
 SELECT id, tenant_id, actor_id, actor_type, action, resource_type, resource_id,
        before, after, ip, user_agent, occurred_at, publish_attempts
 FROM outbox_events
-WHERE published_at IS NULL AND dead_lettered_at IS NULL
+WHERE published_at IS NULL
+  AND dead_lettered_at IS NULL
+  AND (claimed_until IS NULL OR claimed_until < now())
 ORDER BY created_at, id
 LIMIT $1
 FOR UPDATE SKIP LOCKED`
@@ -71,4 +73,20 @@ FOR UPDATE SKIP LOCKED`
 		return nil, fmt.Errorf("outbox: read claimed rows: %w", err)
 	}
 	return out, nil
+}
+
+// markClaimed takes a short lease on the rows for owner. Postgres computes the
+// expiry, so the clocks of publisher instances do not matter.
+func markClaimed(ctx context.Context, tx pgx.Tx, rows []claimRow, owner string, lease time.Duration) error {
+	ids := make([]uuid.UUID, len(rows))
+	for i, r := range rows {
+		ids[i] = r.ID
+	}
+	if _, err := tx.Exec(ctx,
+		`UPDATE outbox_events
+		 SET claimed_by = $1, claimed_until = now() + make_interval(secs => $2)
+		 WHERE id = ANY($3)`, owner, lease.Seconds(), ids); err != nil {
+		return fmt.Errorf("outbox: mark claimed: %w", err)
+	}
+	return nil
 }

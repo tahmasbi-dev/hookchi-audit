@@ -20,7 +20,7 @@ var expectedColumns = []string{
 	"id", "tenant_id", "actor_id", "actor_type", "action", "resource_type",
 	"resource_id", "before", "after", "ip", "user_agent", "occurred_at",
 	"created_at", "published_at", "publish_attempts", "last_error",
-	"dead_lettered_at",
+	"claimed_by", "claimed_until", "dead_lettered_at",
 }
 
 func sampleEvent() outbox.Event {
@@ -270,7 +270,13 @@ func TestMigrationUpDownUp(t *testing.T) {
 
 	require.True(t, errors.Is(m.Up(), migrate.ErrNoChange), "Up must be a no-op when already current")
 
-	require.NoError(t, m.Down())
+	require.NoError(t, m.Steps(-1)) // revert 000002, the table stays
+	withoutLease := columnsOf(t, db)
+	require.Contains(t, withoutLease, "published_at")
+	require.NotContains(t, withoutLease, "claimed_by")
+	require.NotContains(t, withoutLease, "claimed_until")
+
+	require.NoError(t, m.Steps(-1)) // revert 000001, the table is gone
 	require.Empty(t, columnsOf(t, db))
 
 	require.NoError(t, m.Up())
@@ -287,9 +293,13 @@ func TestEmbeddedMigrationsFiles(t *testing.T) {
 	require.Contains(t, string(up), "idx_outbox_unpublished")
 	require.Contains(t, string(down), "DROP TABLE IF EXISTS outbox_events")
 
+	lease, err := outbox.Migrations.ReadFile(outbox.MigrationsDir + "/000002_add_claim_lease.up.sql")
+	require.NoError(t, err)
+	require.Contains(t, string(lease), "claimed_until")
+
 	entries, err := outbox.Migrations.ReadDir(outbox.MigrationsDir)
 	require.NoError(t, err)
-	require.Len(t, entries, 2)
+	require.Len(t, entries, 4)
 }
 
 // Criterion: NewPublisher fails fast with an actionable message when the
@@ -336,6 +346,15 @@ func TestNewPublisherRejectsBadArgs(t *testing.T) {
 	_, err = outbox.NewPublisher(nil, newFakeSink(), outbox.Config{BatchSize: -1}, zerolog.Nop())
 	require.Error(t, err)
 	require.Contains(t, err.Error(), "BatchSize")
+
+	// A lease shorter than the RPC timeout would let another instance take a
+	// row while the owner is still waiting for the RPC.
+	_, err = outbox.NewPublisher(nil, newFakeSink(), outbox.Config{
+		ClaimLease: time.Second,
+		RPCTimeout: time.Minute,
+	}, zerolog.Nop())
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "ClaimLease")
 }
 
 // Criterion: the module depends on Postgres and gRPC only. No broker or

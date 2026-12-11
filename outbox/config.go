@@ -6,7 +6,7 @@ import (
 )
 
 // Config controls the Publisher. Zero values are replaced by the defaults
-// shown. Negative values are rejected by NewPublisher.
+// shown. Invalid values are rejected by NewPublisher.
 type Config struct {
 	BatchSize            int           // default 100
 	BatchBytes           int           // default 1 << 20 (1 MiB)
@@ -18,6 +18,9 @@ type Config struct {
 	BackoffMax           time.Duration // default 60 * time.Second
 	ShutdownDrainTimeout time.Duration // default 15 * time.Second
 	RPCTimeout           time.Duration // default 10 * time.Second
+	// ClaimLease is how long a claimed row stays reserved for this publisher.
+	// Must be at least RPCTimeout. Default 1 * time.Minute.
+	ClaimLease time.Duration
 }
 
 // DefaultConfig returns the configuration used for every zero field.
@@ -33,6 +36,7 @@ func DefaultConfig() Config {
 		BackoffMax:           60 * time.Second,
 		ShutdownDrainTimeout: 15 * time.Second,
 		RPCTimeout:           10 * time.Second,
+		ClaimLease:           time.Minute,
 	}
 }
 
@@ -69,6 +73,9 @@ func (c Config) withDefaults() (Config, error) {
 	if c.RPCTimeout == 0 {
 		c.RPCTimeout = d.RPCTimeout
 	}
+	if c.ClaimLease == 0 {
+		c.ClaimLease = d.ClaimLease
+	}
 
 	switch {
 	case c.BatchSize < 0:
@@ -93,6 +100,10 @@ func (c Config) withDefaults() (Config, error) {
 		return Config{}, fmt.Errorf("outbox: ShutdownDrainTimeout must be positive, got %s", c.ShutdownDrainTimeout)
 	case c.RPCTimeout < 0:
 		return Config{}, fmt.Errorf("outbox: RPCTimeout must be positive, got %s", c.RPCTimeout)
+	case c.ClaimLease < 0:
+		return Config{}, fmt.Errorf("outbox: ClaimLease must be positive, got %s", c.ClaimLease)
+	case c.ClaimLease < c.RPCTimeout:
+		return Config{}, fmt.Errorf("outbox: ClaimLease (%s) must not be smaller than RPCTimeout (%s)", c.ClaimLease, c.RPCTimeout)
 	}
 	return c, nil
 }

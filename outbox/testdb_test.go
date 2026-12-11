@@ -181,6 +181,8 @@ type outboxRow struct {
 	PublishAttempts int
 	LastError       *string
 	DeadLetteredAt  *time.Time
+	ClaimedBy       *string
+	ClaimedUntil    *time.Time
 	OccurredAt      time.Time
 	CreatedAt       time.Time
 	ActorID         *string
@@ -196,10 +198,12 @@ func getOutboxRow(t *testing.T, db *testDB, id uuid.UUID) outboxRow {
 	var r outboxRow
 	err := db.pool.QueryRow(context.Background(), `
 		SELECT published_at, publish_attempts, last_error, dead_lettered_at,
+		       claimed_by, claimed_until,
 		       occurred_at, created_at, actor_id, resource_id, ip, user_agent,
 		       before IS NULL, after IS NULL
 		FROM outbox_events WHERE id = $1`, id).Scan(
 		&r.PublishedAt, &r.PublishAttempts, &r.LastError, &r.DeadLetteredAt,
+		&r.ClaimedBy, &r.ClaimedUntil,
 		&r.OccurredAt, &r.CreatedAt, &r.ActorID, &r.ResourceID, &r.IP, &r.UserAgent,
 		&r.BeforeIsNull, &r.AfterIsNull)
 	require.NoError(t, err)
