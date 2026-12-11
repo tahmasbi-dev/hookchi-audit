@@ -1,0 +1,60 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: outbox
+          POSTGRES_PASSWORD: outbox
+          POSTGRES_DB: outbox
+        ports:
+          - 55432:5432
+        options: >-
+          --health-cmd "pg_isready -U outbox -d outbox"
+          --health-interval 2s
+          --health-timeout 3s
+          --health-retries 30
+    env:
+      OUTBOX_TEST_DATABASE_URL: postgres://outbox:outbox@localhost:55432/outbox?sslmode=disable
+      OUTBOX_TEST_REQUIRE_DB: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.26.x"
+      - name: Format check
+        run: test -z "$(gofmt -l .)"
+      - name: Build
+        run: make build
+      - name: Vet
+        run: make vet
+      - name: Dependency check
+        run: make check-deps
+      - name: Test with real Postgres
+        run: make test
+
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.26.x"
+      - name: Lint
+        run: make lint

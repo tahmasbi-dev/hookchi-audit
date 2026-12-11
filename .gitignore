@@ -1,0 +1,6 @@
+# Freebuff workspace metadata
+.freebuff/
+
+# Go test and coverage output
+*.test
+coverage.out
