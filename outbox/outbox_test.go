@@ -257,8 +257,8 @@ func TestRecordManyIsAtomic(t *testing.T) {
 	require.Zero(t, countOutbox(t, db, ""))
 }
 
-// Criterion: the embedded migrations round-trip: up, down, up, and Up again is
-// a no-op.
+// Criterion: the embedded migrations round-trip one step at a time: up, down
+// to 000001, down to empty, up again, and Up again is a no-op.
 func TestMigrationUpDownUp(t *testing.T) {
 	db := newTestDB(t)
 	sqlDB, err := sql.Open("pgx", db.url)

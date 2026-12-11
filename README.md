@@ -67,11 +67,11 @@ for f in outbox/migrations/*.up.sql; do
 done
 ```
 
-Use `.down.sql` to roll back. It drops the table, so do not run it while
-unpublished events exist.
+Use the `.down.sql` files to roll back. They remove the claim columns, then
+drop the table, so do not run them while unpublished events exist.
 
 `NewPublisher` reads `information_schema` and refuses to start when
-`outbox_events` or one of its 17 required columns is missing. The message tells
+`outbox_events` or one of its 19 required columns is missing. The message tells
 the operator to apply the migrations. It never repairs the schema itself.
 
 ## 3. Wiring
