@@ -116,6 +116,9 @@ func (p *Publisher) Wake() {
 // stranded by a previous crash, then drains on Wake, on every sweep tick, and
 // once more (best effort) during shutdown.
 //
+// One drain keeps claiming while batches come back full, so a backlog larger
+// than one batch does not wait for the next sweep tick.
+//
 // Run must be called from one goroutine. Use one Publisher per goroutine.
 func (p *Publisher) Run(ctx context.Context) {
 	p.drainOnce(ctx)
@@ -143,39 +146,47 @@ func (p *Publisher) Run(ctx context.Context) {
 	}
 }
 
+// drainOnce publishes batches until the queue is empty. A full batch means
+// more rows probably wait, so the next batch is claimed at once. A failed or
+// rejected batch ends the drain; the sweep tick or Wake starts the next try.
 func (p *Publisher) drainOnce(ctx context.Context) {
 	if p.inBackoff() {
 		p.logger.Debug().Msg("outbox: drain skipped, backoff active")
 		return
 	}
-	if ctx.Err() != nil {
-		return
-	}
-	if err := p.drain(ctx); err != nil {
-		if ctx.Err() != nil {
-			p.logger.Debug().Err(err).Msg("outbox: drain stopped because context ended")
+	for ctx.Err() == nil {
+		full, err := p.drain(ctx)
+		if err != nil {
+			if ctx.Err() != nil {
+				p.logger.Debug().Err(err).Msg("outbox: drain stopped because context ended")
+				return
+			}
+			p.logger.Error().Err(err).Msg("outbox: drain failed")
 			return
 		}
-		p.logger.Error().Err(err).Msg("outbox: drain failed")
-		return
+		if !full {
+			break
+		}
 	}
+	// Best effort: a cancelled context makes this a no-op debug log.
 	p.refreshGauges(ctx)
 }
 
 // drain claims one batch with a short lease and publishes it. No transaction
-// or row lock stays open during the RPC.
-func (p *Publisher) drain(ctx context.Context) error {
+// or row lock stays open during the RPC. It reports whether the claim was full
+// and clean, which means the caller can claim again right away.
+func (p *Publisher) drain(ctx context.Context) (bool, error) {
 	owner := uuid.NewString()
 
 	claimCtx, claimCancel := context.WithTimeout(context.WithoutCancel(ctx), p.cfg.ShutdownDrainTimeout)
 	defer claimCancel()
 
-	rows, err := p.claimBatch(claimCtx, owner)
+	rows, full, err := p.claimBatch(claimCtx, owner)
 	if err != nil {
-		return err
+		return false, err
 	}
 	if len(rows) == 0 {
-		return nil
+		return false, nil
 	}
 
 	events := make([]Event, len(rows))
@@ -197,7 +208,7 @@ func (p *Publisher) drain(ctx context.Context) error {
 
 	if publishErr != nil {
 		if err := p.recordFailure(dbCtx, rows, owner, publishErr); err != nil {
-			return err
+			return false, err
 		}
 		next := p.setBackoff(maxAttempts(rows) + 1)
 		reason := errorReason(publishErr)
@@ -208,12 +219,12 @@ func (p *Publisher) drain(ctx context.Context) error {
 			Int("events", len(events)).
 			Time("next_attempt_at", next).
 			Msg("outbox: publish failed, backing off")
-		return nil
+		return false, nil
 	}
 
 	accepted, rejected := reconcile(rows, res)
 	if err := p.recordSuccess(dbCtx, accepted, rejected, owner); err != nil {
-		return err
+		return false, err
 	}
 	p.clearBackoff()
 
@@ -223,35 +234,43 @@ func (p *Publisher) drain(ctx context.Context) error {
 		Int("rejected", len(rejected)).
 		Dur("duration", time.Since(start)).
 		Msg("outbox: batch published")
-	return nil
+
+	// A rejection means the Audit Service is refusing events. One more claim
+	// would hit the same rows again, so end the drain and let the next tick
+	// retry them.
+	return full && len(rejected) == 0, nil
 }
 
 // claimBatch selects rows, trims the batch, marks the kept rows with this
 // owner and a lease, then commits. The select locks rows only for these few
 // statements; after the commit the lease keeps other publishers away.
-func (p *Publisher) claimBatch(ctx context.Context, owner string) ([]claimRow, error) {
+//
+// full reports that the select returned BatchSize rows, so more rows are
+// probably waiting. The bytes limit may trim the returned rows below that.
+func (p *Publisher) claimBatch(ctx context.Context, owner string) ([]claimRow, bool, error) {
 	tx, err := p.pool.Begin(ctx)
 	if err != nil {
-		return nil, fmt.Errorf("outbox: begin claim: %w", err)
+		return nil, false, fmt.Errorf("outbox: begin claim: %w", err)
 	}
 	defer rollback(tx)
 
 	rows, err := claim(ctx, tx, p.cfg.BatchSize)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	if len(rows) == 0 {
-		return nil, nil
+		return nil, false, nil
 	}
+	full := len(rows) == p.cfg.BatchSize
 
 	rows = limitBatch(rows, p.cfg.BatchBytes)
 	if err := markClaimed(ctx, tx, rows, owner, p.cfg.ClaimLease); err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	if err := tx.Commit(ctx); err != nil {
-		return nil, fmt.Errorf("outbox: commit claim: %w", err)
+		return nil, false, fmt.Errorf("outbox: commit claim: %w", err)
 	}
-	return rows, nil
+	return rows, full, nil
 }
 
 // recordFailure stores a transport error and releases the lease, but only for

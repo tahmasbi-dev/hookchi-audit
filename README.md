@@ -129,9 +129,12 @@ go publisher.Run(ctx) // ctx is cancelled on shutdown
 ```
 
 `Run` drains once at startup to recover rows stranded by a crash, then drains
-on `Wake`, on each sweep tick, on each prune tick, and once more during
-shutdown. Do not start more than one `Run` per `Publisher`; you may run several
-`Publisher` instances against the same table.
+on `Wake`, on each sweep tick, and once more during shutdown. A drain keeps
+claiming while batches come back full, so a backlog moves at the speed of the
+Audit Service and not at `BatchSize / SweepInterval`. A drain stops when the
+queue is empty, when a publish fails, or when a batch has a rejection. Do not
+start more than one `Run` per `Publisher`; you may run several `Publisher`
+instances against the same table.
 
 `WaitGroup` and error handling stay in your code:
 
@@ -149,7 +152,7 @@ All `Config` fields are optional. Zero means the default:
 
 | Field | Default | Meaning |
 | --- | --- | --- |
-| `BatchSize` | 100 | max rows claimed per batch |
+| `BatchSize` | 100 | max rows claimed per batch; a full batch starts the next claim at once |
 | `BatchBytes` | 1 MiB | max estimated payload per gRPC call |
 | `SweepInterval` | 5s | poll interval when no `Wake` arrives |
 | `PruneInterval` | 1h | how often published rows are deleted |

@@ -312,6 +312,31 @@ func TestPublisherWakeDrainsImmediately(t *testing.T) {
 	})
 }
 
+// Criterion: one drain keeps claiming while batches come back full. A backlog
+// larger than one batch must not wait for the next sweep tick.
+func TestPublisherDrainsFullBatchesUntilEmpty(t *testing.T) {
+	db := newMigratedTestDB(t)
+	sink := newFakeSink()
+
+	cfg := fastConfig()
+	cfg.BatchSize = 2
+	cfg.SweepInterval = time.Hour // only the drain loop can move these rows
+
+	for i := 0; i < 7; i++ {
+		insertEvent(t, db, sampleEvent())
+	}
+
+	runPublisher(t, newTestPublisher(t, db, sink, cfg))
+
+	waitFor(t, 10*time.Second, 20*time.Millisecond, "backlog drained without a sweep tick", func() bool {
+		return publishedCount(t, db) == 7
+	})
+
+	batches := sink.Batches()
+	require.Len(t, batches, 4, "2+2+2 rows are full batches, then 1 row ends the drain")
+	require.Len(t, eventsByID(batches), 7, "each row is sent once")
+}
+
 // Criterion: BatchBytes limits a batch. The first row is always kept.
 func TestPublisherRespectsBatchBytes(t *testing.T) {
 	db := newMigratedTestDB(t)

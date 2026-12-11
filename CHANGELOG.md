@@ -6,6 +6,14 @@ and the project uses [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Changed
+
+- One drain now keeps claiming while batches come back full, instead of
+  sending one batch per sweep tick. Before this, the default `BatchSize` 100
+  and `SweepInterval` 5s moved about 20 events per second per publisher, so a
+  large backlog grew. A drain stops on a publish failure or a rejection, so a
+  failing Audit Service is not hit in a tight loop.
+
 ## [0.2.0] - 2026-12-11
 
 ### Changed
