@@ -88,8 +88,9 @@ func TestPublisherPublishesAndShutsDownCleanly(t *testing.T) {
 	sink := newFakeSink()
 	leaks := []goleak.Option{
 		goleak.IgnoreCurrent(),
-		// pgxpool starts this goroutine lazily, sometimes after IgnoreCurrent().
-		goleak.IgnoreTopFunction("github.com/jackc/pgx/v5/pgxpool.(*Pool).triggerHealthCheck.func1"),
+		// pgxpool starts this goroutine lazily, sometimes after IgnoreCurrent(),
+		// and it sleeps most of the time, so match it anywhere in the stack.
+		goleak.IgnoreAnyFunction("github.com/jackc/pgx/v5/pgxpool.(*Pool).triggerHealthCheck.func1"),
 	}
 
 	e := sampleEvent()

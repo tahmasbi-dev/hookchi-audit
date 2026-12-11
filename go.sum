@@ -95,8 +95,8 @@ github.com/stretchr/testify v1.3.0/go.mod h1:M5WIy9Dh21IEIfnGCwXGc5bZfKNJtfHm1UV
 github.com/stretchr/testify v1.7.0/go.mod h1:6Fq8oRcR53rry900zMqJjRRixrwX3KX962/h/Wwjteg=
 github.com/stretchr/testify v1.11.1 h1:7s2iGBzp5EwR7/aIZr8ao5+dra3wiQyKjjFuvgVKu7U=
 github.com/stretchr/testify v1.11.1/go.mod h1:wZwfW3scLgRK+23gO65QZefKpKQRnfz6sD981Nm4B6U=
-github.com/tahmasbi-dev/hookchi-contracts v0.1.1-0.20261211120014-a17bbe1304ae h1:Dc7JlC/Bw76RjmOoHGS0+TvhkqDzV8YM+QZOSHhXvXM=
-github.com/tahmasbi-dev/hookchi-contracts v0.1.1-0.20261211120014-a17bbe1304ae/go.mod h1:YrdC86QN+dFWvjKlIKqXxgeOsRh74/VHDhiNRuEy1Dk=
+github.com/tahmasbi-dev/hookchi-contracts v0.2.0 h1:zOZfbeB1wnh8HDzTeV9yL/6MKkIjCrZ0LVYDqEdIRBw=
+github.com/tahmasbi-dev/hookchi-contracts v0.2.0/go.mod h1:YrdC86QN+dFWvjKlIKqXxgeOsRh74/VHDhiNRuEy1Dk=
 go.opentelemetry.io/auto/sdk v1.2.1 h1:jXsnJ4Lmnqd11kwkBV2LgLoFMZKizbCi5fNZ/ipaZ64=
 go.opentelemetry.io/auto/sdk v1.2.1/go.mod h1:KRTj+aOaElaLi+wW1kO/DZRXwkF4C5xPbEe3ZiIhN7Y=
 go.opentelemetry.io/contrib/instrumentation/net/http/otelhttp v0.54.0 h1:TT4fX+nBOA/+LUkobKGW1ydGcn+G3vRw9+g5HwCphpk=

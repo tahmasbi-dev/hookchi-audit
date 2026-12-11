@@ -10,7 +10,7 @@ require (
 	github.com/prometheus/client_model v0.6.2
 	github.com/rs/zerolog v1.34.0
 	github.com/stretchr/testify v1.11.1
-	github.com/tahmasbi-dev/hookchi-contracts v0.1.1-0.20261211120014-a17bbe1304ae
+	github.com/tahmasbi-dev/hookchi-contracts v0.2.0
 	go.uber.org/goleak v1.3.0
 	google.golang.org/grpc v1.85.1
 	google.golang.org/protobuf v1.36.12

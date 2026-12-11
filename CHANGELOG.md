@@ -11,8 +11,8 @@ and the project uses [Semantic Versioning](https://semver.org/).
 - The audit contract moved to the shared contracts module
   `github.com/tahmasbi-dev/hookchi-contracts` (`gen/go/audit/v1`, package
   `auditv1`). The library no longer ships `api/v1`; import the gRPC client
-  from the contracts module. Updates to the proto now happen in one place
-  for every service.
+  from the contracts module, pinned at `v0.2.0`. Updates to the proto now
+  happen in one place for every service.
 
 ## [0.1.0] - 2026-12-11
 
